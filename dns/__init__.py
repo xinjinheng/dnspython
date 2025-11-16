@@ -53,6 +53,7 @@ __all__ = [
     "rrset",
     "serial",
     "set",
+    "smartresolver",
     "tokenizer",
     "transaction",
     "tsig",
@@ -67,6 +68,8 @@ __all__ = [
     "zone",
     "zonetypes",
     "zonefile",
+    "dnssecverifier",
+    "anomaly_detector",
 ]
 
 from dns.version import version as __version__  # noqa
