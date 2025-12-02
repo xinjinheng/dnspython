@@ -140,6 +140,27 @@ class Timeout(DNSException):
         super().__init__(*args, **kwargs)
 
 
+class ConnectTimeout(Timeout):
+    """The DNS connection timed out."""
+
+    supp_kwargs = {"timeout", "address", "protocol"}
+    fmt = "DNS connection to {address} via {protocol} timed out after {timeout:.3f} seconds"
+
+
+class ReadTimeout(Timeout):
+    """The DNS read operation timed out."""
+
+    supp_kwargs = {"timeout", "address", "protocol"}
+    fmt = "DNS read from {address} via {protocol} timed out after {timeout:.3f} seconds"
+
+
+class TotalTimeout(Timeout):
+    """The total DNS operation timed out."""
+
+    supp_kwargs = {"timeout", "address", "protocol"}
+    fmt = "Total DNS operation to {address} via {protocol} timed out after {timeout:.3f} seconds"
+
+
 class UnsupportedAlgorithm(DNSException):
     """The DNSSEC algorithm is not supported."""
 
