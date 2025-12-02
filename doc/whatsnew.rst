@@ -6,7 +6,28 @@ What's New in dnspython
 2.9.0 (in development)
 ----------------------
 
-TBD
+* The dns.asyncquery module now includes comprehensive timeout control and enhanced exception handling:
+
+  * Added three-level timeout control for all asynchronous query functions (udp, tcp, tls, https, quic):
+    - connect_timeout: Timeout for establishing network connections (default 5 seconds)
+    - read_timeout: Timeout for receiving the first data after connection is established (default 10 seconds)
+    - total_timeout: Maximum total time for the entire query (default 30 seconds)
+  
+  * New TimeoutConfig class to centralize timeout management, supporting configuration via environment variables:
+    - DNS_CONNECT_TIMEOUT: Global default connect timeout
+    - DNS_READ_TIMEOUT: Global default read timeout
+    - DNS_TOTAL_TIMEOUT: Global default total timeout
+  
+  * Enhanced exception hierarchy with new timeout-specific exceptions:
+    - ConnectTimeout: Raised when connection establishment times out
+    - ReadTimeout: Raised when no data is received within the read timeout period
+    - TotalTimeout: Raised when the total query time exceeds the total timeout
+  
+  * UDP queries now include automatic retry mechanism with configurable retry_count parameter (default 1 retry)
+  
+  * Added cancel_callback parameter to all async query functions, allowing users to register cleanup callbacks that are executed when queries complete, timeout, or are cancelled
+  
+  * Comprehensive exception conversion from low-level IO exceptions to dnspython-specific exceptions with detailed error context
 
 * The socket type parameter to socket.getaddrinfo used to be called "socktype" in
   Python 2, but was renamed to "type" in Python 3.  We applied this change on

@@ -24,10 +24,12 @@ import socket
 import struct
 import time
 import urllib.parse
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Dict, Optional, Tuple, Union, cast
 
+import os
 import dns.asyncbackend
 import dns.exception
+from dns.exception import Timeout, ConnectTimeout, ReadTimeout, TotalTimeout
 import dns.inet
 import dns.message
 import dns.name
@@ -50,6 +52,24 @@ from dns.query import (
     have_doh,
     make_ssl_context,
 )
+
+class TimeoutConfig:
+    """Timeout configuration for DNS queries.
+
+    Attributes:
+        connect_timeout: Timeout for connection establishment in seconds.
+        read_timeout: Timeout for first data reception in seconds.
+        total_timeout: Total timeout for the entire query operation in seconds.
+    """
+    def __init__(
+        self,
+        connect_timeout: Optional[float] = None,
+        read_timeout: Optional[float] = None,
+        total_timeout: Optional[float] = None
+    ):
+        self.connect_timeout = connect_timeout or float(os.getenv("DNS_CONNECT_TIMEOUT", "5.0"))
+        self.read_timeout = read_timeout or float(os.getenv("DNS_READ_TIMEOUT", "10.0"))
+        self.total_timeout = total_timeout or float(os.getenv("DNS_TOTAL_TIMEOUT", "30.0"))
 
 try:
     import ssl
@@ -79,20 +99,31 @@ def _source_tuple(af, address, port):
         return None
 
 
-def _timeout(expiration, now=None):
+def _timeout(expiration, now=None, timeout_type=None, destination=None, protocol=None):
     if expiration is not None:
         if not now:
             now = time.time()
-        return max(expiration - now, 0)
+        remaining = max(expiration - now, 0)
+        if remaining == 0:
+            elapsed = now - (expiration - remaining)
+            if timeout_type == "connect":
+                raise ConnectTimeout(timeout=elapsed, destination=destination, protocol=protocol)
+            elif timeout_type == "read":
+                raise ReadTimeout(timeout=elapsed, destination=destination, protocol=protocol)
+            elif timeout_type == "total":
+                raise TotalTimeout(timeout=elapsed, destination=destination, protocol=protocol)
+            else:
+                raise Timeout(timeout=elapsed)
+        return remaining
     else:
         return None
 
 
 async def send_udp(
     sock: dns.asyncbackend.DatagramSocket,
-    what: dns.message.Message | bytes,
+    what: Union[dns.message.Message, bytes],
     destination: Any,
-    expiration: float | None = None,
+    expiration: Optional[float] = None,
 ) -> Tuple[int, float]:
     """Send a DNS message to the specified UDP socket.
 
@@ -120,16 +151,16 @@ async def send_udp(
 
 async def receive_udp(
     sock: dns.asyncbackend.DatagramSocket,
-    destination: Any | None = None,
-    expiration: float | None = None,
+    destination: Optional[Any] = None,
+    expiration: Optional[float] = None,
     ignore_unexpected: bool = False,
     one_rr_per_rrset: bool = False,
-    keyring: Dict[dns.name.Name, dns.tsig.Key] | None = None,
-    request_mac: bytes | None = b"",
+    keyring: Optional[Dict[dns.name.Name, dns.tsig.Key]] = None,
+    request_mac: Optional[bytes] = b"",
     ignore_trailing: bool = False,
     raise_on_truncation: bool = False,
     ignore_errors: bool = False,
-    query: dns.message.Message | None = None,
+    query: Optional[dns.message.Message] = None,
 ) -> Any:
     """Read a DNS message from a UDP socket.
 
@@ -182,17 +213,22 @@ async def receive_udp(
 async def udp(
     q: dns.message.Message,
     where: str,
-    timeout: float | None = None,
+    timeout: Optional[float] = None,
     port: int = 53,
-    source: str | None = None,
+    source: Optional[str] = None,
     source_port: int = 0,
     ignore_unexpected: bool = False,
     one_rr_per_rrset: bool = False,
     ignore_trailing: bool = False,
     raise_on_truncation: bool = False,
-    sock: dns.asyncbackend.DatagramSocket | None = None,
-    backend: dns.asyncbackend.Backend | None = None,
+    sock: Optional[dns.asyncbackend.DatagramSocket] = None,
+    backend: Optional[dns.asyncbackend.Backend] = None,
     ignore_errors: bool = False,
+    connect_timeout: Optional[float] = None,
+    read_timeout: Optional[float] = None,
+    total_timeout: Optional[float] = None,
+    retry_count: int = 1,
+    cancel_callback: Optional[callable] = None,
 ) -> dns.message.Message:
     """Return the response obtained after sending a query via UDP.
 
@@ -204,60 +240,110 @@ async def udp(
     *backend*, a ``dns.asyncbackend.Backend``, or ``None``.  If ``None``,
     the default, then dnspython will use the default backend.
 
+    *connect_timeout*, a ``float`` or ``None``, the timeout for connection
+    establishment in seconds.  If None, the default from TimeoutConfig is used.
+
+    *read_timeout*, a ``float`` or ``None``, the timeout for first data reception
+    in seconds.  If None, the default from TimeoutConfig is used.
+
+    *total_timeout*, a ``float`` or ``None``, the total timeout for the entire
+    query operation in seconds.  If None, the default from TimeoutConfig is used.
+
+    *retry_count*, an ``int``, the number of times to retry the query if it
+    times out or fails.  Default is 1.
+
+    *cancel_callback*, a ``callable`` or ``None``, a function to be called when
+    the query is canceled or times out, for resource cleanup.
+
     See :py:func:`dns.query.udp()` for the documentation of the other
     parameters, exceptions, and return type of this method.
     """
-    wire = q.to_wire()
-    (begin_time, expiration) = _compute_times(timeout)
+    # Create timeout configuration
+    timeout_config = TimeoutConfig(connect_timeout, read_timeout, total_timeout)
+    use_total_timeout = total_timeout if total_timeout is not None else timeout
+    (begin_time, total_expiration) = _compute_times(use_total_timeout or timeout_config.total_timeout)
+    
     af = dns.inet.af_for_address(where)
     destination = _lltuple((where, port), af)
-    if sock:
-        cm: contextlib.AbstractAsyncContextManager = NullContext(sock)
-    else:
-        if not backend:
-            backend = dns.asyncbackend.get_default_backend()
-        stuple = _source_tuple(af, source, source_port)
-        if backend.datagram_connection_required():
-            dtuple = (where, port)
-        else:
-            dtuple = None
-        cm = await backend.make_socket(af, socket.SOCK_DGRAM, 0, stuple, dtuple)
-    async with cm as s:
-        await send_udp(s, wire, destination, expiration)  # pyright: ignore
-        (r, received_time, _) = await receive_udp(
-            s,  # pyright: ignore
-            destination,
-            expiration,
-            ignore_unexpected,
-            one_rr_per_rrset,
-            q.keyring,
-            q.mac,
-            ignore_trailing,
-            raise_on_truncation,
-            ignore_errors,
-            q,
-        )
-        r.time = received_time - begin_time
-        # We don't need to check q.is_response() if we are in ignore_errors mode
-        # as receive_udp() will have checked it.
-        if not (ignore_errors or q.is_response(r)):
-            raise BadResponse
-        return r
+    current_source_port = source_port
+    
+    try:
+        for attempt in range(retry_count + 1):
+            try:
+                if sock:
+                    cm: contextlib.AbstractAsyncContextManager = NullContext(sock)
+                else:
+                    if not backend:
+                        backend = dns.asyncbackend.get_default_backend()
+                    # Use different source port for each retry
+                    stuple = _source_tuple(af, source, current_source_port if attempt == 0 else 0)
+                    if backend.datagram_connection_required():
+                        dtuple = (where, port)
+                    else:
+                        dtuple = None
+                    # Create socket with connect timeout
+                    connect_expiration = begin_time + timeout_config.connect_timeout
+                    cm = await backend.make_socket(af, socket.SOCK_DGRAM, 0, stuple, dtuple, _timeout(connect_expiration, time.time(), "connect", f"{where}:{port}", "udp"))
+                
+                async with cm as s:
+                    # Send query with read timeout
+                    wire = q.to_wire()
+                    read_expiration = time.time() + timeout_config.read_timeout
+                    await send_udp(s, wire, destination, min(read_expiration, total_expiration))  # pyright: ignore
+                    
+                    # Receive response with read timeout
+                    (r, received_time, _) = await receive_udp(
+                        s,  # pyright: ignore
+                        destination,
+                        min(read_expiration, total_expiration),
+                        ignore_unexpected,
+                        one_rr_per_rrset,
+                        q.keyring,
+                        q.mac,
+                        ignore_trailing,
+                        raise_on_truncation,
+                        ignore_errors,
+                        q,
+                    )
+                    r.time = received_time - begin_time
+                    # We don't need to check q.is_response() if we are in ignore_errors mode
+                    # as receive_udp() will have checked it.
+                    if not (ignore_errors or q.is_response(r)):
+                        raise BadResponse
+                    return r
+            except (Timeout, socket.timeout, ConnectionError) as e:
+                if attempt >= retry_count:
+                    # Convert to appropriate dnspython exception
+                    if isinstance(e, (ConnectTimeout, ReadTimeout, TotalTimeout)):
+                        raise
+                    elif isinstance(e, socket.timeout):
+                        raise Timeout(timeout=timeout_config.total_timeout) from e
+                    else:
+                        raise dns.exception.DNSException(f"UDP query failed: {str(e)}") from e
+                # Update source port for next retry
+                current_source_port = random.randint(1024, 65535)
+    finally:
+        if cancel_callback:
+            try:
+                cancel_callback()
+            except Exception:
+                # Ignore exceptions in cancel callback
+                pass
 
 
 async def udp_with_fallback(
     q: dns.message.Message,
     where: str,
-    timeout: float | None = None,
+    timeout: Optional[float] = None,
     port: int = 53,
-    source: str | None = None,
+    source: Optional[str] = None,
     source_port: int = 0,
     ignore_unexpected: bool = False,
     one_rr_per_rrset: bool = False,
     ignore_trailing: bool = False,
-    udp_sock: dns.asyncbackend.DatagramSocket | None = None,
-    tcp_sock: dns.asyncbackend.StreamSocket | None = None,
-    backend: dns.asyncbackend.Backend | None = None,
+    udp_sock: Optional[dns.asyncbackend.DatagramSocket] = None,
+    tcp_sock: Optional[dns.asyncbackend.StreamSocket] = None,
+    backend: Optional[dns.asyncbackend.Backend] = None,
     ignore_errors: bool = False,
 ) -> Tuple[dns.message.Message, bool]:
     """Return the response to the query, trying UDP first and falling back
@@ -385,14 +471,18 @@ async def receive_tcp(
 async def tcp(
     q: dns.message.Message,
     where: str,
-    timeout: float | None = None,
+    timeout: Optional[float] = None,
     port: int = 53,
-    source: str | None = None,
+    source: Optional[str] = None,
     source_port: int = 0,
     one_rr_per_rrset: bool = False,
     ignore_trailing: bool = False,
-    sock: dns.asyncbackend.StreamSocket | None = None,
-    backend: dns.asyncbackend.Backend | None = None,
+    sock: Optional[dns.asyncbackend.StreamSocket] = None,
+    backend: Optional[dns.asyncbackend.Backend] = None,
+    connect_timeout: Optional[float] = None,
+    read_timeout: Optional[float] = None,
+    total_timeout: Optional[float] = None,
+    cancel_callback: Optional[callable] = None,
 ) -> dns.message.Message:
     """Return the response obtained after sending a query via TCP.
 
@@ -404,43 +494,85 @@ async def tcp(
     *backend*, a ``dns.asyncbackend.Backend``, or ``None``.  If ``None``,
     the default, then dnspython will use the default backend.
 
+    *connect_timeout*, a ``float`` or ``None``, the timeout for connection
+    establishment in seconds.  If None, the default from TimeoutConfig is used.
+
+    *read_timeout*, a ``float`` or ``None``, the timeout for first data reception
+    in seconds.  If None, the default from TimeoutConfig is used.
+
+    *total_timeout*, a ``float`` or ``None``, the total timeout for the entire
+    query operation in seconds.  If None, the default from TimeoutConfig is used.
+
+    *cancel_callback*, a ``callable`` or ``None``, a function to be called when
+    the query is canceled or times out, for resource cleanup.
+
     See :py:func:`dns.query.tcp()` for the documentation of the other
     parameters, exceptions, and return type of this method.
     """
 
     wire = q.to_wire()
-    (begin_time, expiration) = _compute_times(timeout)
-    if sock:
-        # Verify that the socket is connected, as if it's not connected,
-        # it's not writable, and the polling in send_tcp() will time out or
-        # hang forever.
-        await sock.getpeername()
-        cm: contextlib.AbstractAsyncContextManager = NullContext(sock)
-    else:
-        # These are simple (address, port) pairs, not family-dependent tuples
-        # you pass to low-level socket code.
-        af = dns.inet.af_for_address(where)
-        stuple = _source_tuple(af, source, source_port)
-        dtuple = (where, port)
-        if not backend:
-            backend = dns.asyncbackend.get_default_backend()
-        cm = await backend.make_socket(
-            af, socket.SOCK_STREAM, 0, stuple, dtuple, timeout
-        )
-    async with cm as s:
-        await send_tcp(s, wire, expiration)  # pyright: ignore
-        (r, received_time) = await receive_tcp(
-            s,  # pyright: ignore
-            expiration,
-            one_rr_per_rrset,
-            q.keyring,
-            q.mac,
-            ignore_trailing,
-        )
-        r.time = received_time - begin_time
-        if not q.is_response(r):
-            raise BadResponse
-        return r
+    
+    # Create timeout configuration
+    timeout_config = TimeoutConfig(connect_timeout, read_timeout, total_timeout)
+    use_total_timeout = total_timeout if total_timeout is not None else timeout
+    (begin_time, total_expiration) = _compute_times(use_total_timeout or timeout_config.total_timeout)
+    
+    try:
+        if sock:
+            # Verify that the socket is connected, as if it's not connected,
+            # it's not writable, and the polling in send_tcp() will time out or
+            # hang forever.
+            await sock.getpeername()
+            cm: contextlib.AbstractAsyncContextManager = NullContext(sock)
+        else:
+            # These are simple (address, port) pairs, not family-dependent tuples
+            # you pass to low-level socket code.
+            af = dns.inet.af_for_address(where)
+            stuple = _source_tuple(af, source, source_port)
+            dtuple = (where, port)
+            if not backend:
+                backend = dns.asyncbackend.get_default_backend()
+            # Create socket with connect timeout
+            connect_expiration = begin_time + timeout_config.connect_timeout
+            cm = await backend.make_socket(
+                af, socket.SOCK_STREAM, 0, stuple, dtuple, _timeout(connect_expiration, time.time(), "connect", f"{where}:{port}", "tcp")
+            )
+        
+        async with cm as s:
+            # Send query with read timeout
+            read_expiration = time.time() + timeout_config.read_timeout
+            await send_tcp(s, wire, min(read_expiration, total_expiration))  # pyright: ignore
+            
+            # Receive response with read timeout
+            (r, received_time) = await receive_tcp(
+                s,  # pyright: ignore
+                min(read_expiration, total_expiration),
+                one_rr_per_rrset,
+                q.keyring,
+                q.mac,
+                ignore_trailing,
+            )
+            r.time = received_time - begin_time
+            if not q.is_response(r):
+                raise BadResponse
+            return r
+    except (Timeout, socket.timeout, ConnectionError, ssl.SSLError) as e:
+        # Convert to appropriate dnspython exception
+        if isinstance(e, (ConnectTimeout, ReadTimeout, TotalTimeout)):
+            raise
+        elif isinstance(e, socket.timeout):
+            raise Timeout(timeout=timeout_config.total_timeout) from e
+        elif isinstance(e, ssl.SSLError):
+            raise dns.exception.DNSException(f"TCP SSL error: {str(e)}") from e
+        else:
+            raise dns.exception.DNSException(f"TCP query failed: {str(e)}") from e
+    finally:
+        if cancel_callback:
+            try:
+                cancel_callback()
+            except Exception:
+                # Ignore exceptions in cancel callback
+                pass
 
 
 async def tls(
@@ -453,64 +585,107 @@ async def tls(
     one_rr_per_rrset: bool = False,
     ignore_trailing: bool = False,
     sock: dns.asyncbackend.StreamSocket | None = None,
-    backend: dns.asyncbackend.Backend | None = None,
-    ssl_context: ssl.SSLContext | None = None,
-    server_hostname: str | None = None,
-    verify: bool | str = True,
+    backend: Optional[dns.asyncbackend.Backend] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+    server_hostname: Optional[str] = None,
+    verify: Union[bool, str] = True,
+    connect_timeout: Optional[float] = None,
+    read_timeout: Optional[float] = None,
+    total_timeout: Optional[float] = None,
+    cancel_callback: Optional[callable] = None,
 ) -> dns.message.Message:
     """Return the response obtained after sending a query via TLS.
 
     *sock*, an ``asyncbackend.StreamSocket``, or ``None``, the socket
     to use for the query.  If ``None``, the default, a socket is
     created.  Note that if a socket is provided, it must be a
-    connected SSL stream socket, and *where*, *port*,
-    *source*, *source_port*, *backend*, *ssl_context*, and *server_hostname*
+    connected SSL stream socket, and *where*, *port*, *source*, *source_port*, *backend*, *ssl_context*, and *server_hostname*
     are ignored.
 
     *backend*, a ``dns.asyncbackend.Backend``, or ``None``.  If ``None``,
     the default, then dnspython will use the default backend.
 
+    *connect_timeout*, a ``float`` or ``None``, the timeout for connection
+    establishment in seconds.  If None, the default from TimeoutConfig is used.
+
+    *read_timeout*, a ``float`` or ``None``, the timeout for first data reception
+    in seconds.  If None, the default from TimeoutConfig is used.
+
+    *total_timeout*, a ``float`` or ``None``, the total timeout for the entire
+    query operation in seconds.  If None, the default from TimeoutConfig is used.
+
+    *cancel_callback*, a ``callable`` or ``None``, a function to be called when
+    the query is canceled or times out, for resource cleanup.
+
     See :py:func:`dns.query.tls()` for the documentation of the other
     parameters, exceptions, and return type of this method.
     """
-    (begin_time, expiration) = _compute_times(timeout)
-    if sock:
-        cm: contextlib.AbstractAsyncContextManager = NullContext(sock)
-    else:
-        if ssl_context is None:
-            ssl_context = make_ssl_context(verify, server_hostname is not None, ["dot"])
-        af = dns.inet.af_for_address(where)
-        stuple = _source_tuple(af, source, source_port)
-        dtuple = (where, port)
-        if not backend:
-            backend = dns.asyncbackend.get_default_backend()
-        cm = await backend.make_socket(
-            af,
-            socket.SOCK_STREAM,
-            0,
-            stuple,
-            dtuple,
-            timeout,
-            ssl_context,
-            server_hostname,
-        )
-    async with cm as s:
-        timeout = _timeout(expiration)
-        response = await tcp(
-            q,
-            where,
-            timeout,
-            port,
-            source,
-            source_port,
-            one_rr_per_rrset,
-            ignore_trailing,
-            s,
-            backend,
-        )
-        end_time = time.time()
-        response.time = end_time - begin_time
-        return response
+    # Create timeout configuration
+    timeout_config = TimeoutConfig(connect_timeout, read_timeout, total_timeout)
+    use_total_timeout = total_timeout if total_timeout is not None else timeout
+    (begin_time, total_expiration) = _compute_times(use_total_timeout or timeout_config.total_timeout)
+    
+    try:
+        if sock:
+            cm: contextlib.AbstractAsyncContextManager = NullContext(sock)
+        else:
+            if ssl_context is None:
+                ssl_context = make_ssl_context(verify, server_hostname is not None, ["dot"])
+            af = dns.inet.af_for_address(where)
+            stuple = _source_tuple(af, source, source_port)
+            dtuple = (where, port)
+            if not backend:
+                backend = dns.asyncbackend.get_default_backend()
+            # Create socket with connect timeout
+            connect_expiration = begin_time + timeout_config.connect_timeout
+            cm = await backend.make_socket(
+                af,
+                socket.SOCK_STREAM,
+                0,
+                stuple,
+                dtuple,
+                _timeout(connect_expiration, time.time(), "connect", f"{where}:{port}", "tls"),
+                ssl_context,
+                server_hostname,
+            )
+        
+        async with cm as s:
+            # Call tcp with our enhanced timeout parameters
+            response = await tcp(
+                q,
+                where,
+                None,
+                port,
+                source,
+                source_port,
+                one_rr_per_rrset,
+                ignore_trailing,
+                s,
+                backend,
+                connect_timeout=timeout_config.connect_timeout,
+                read_timeout=timeout_config.read_timeout,
+                total_timeout=use_total_timeout,
+            )
+            end_time = time.time()
+            response.time = end_time - begin_time
+            return response
+    except (Timeout, socket.timeout, ConnectionError, ssl.SSLError) as e:
+        # Convert to appropriate dnspython exception
+        if isinstance(e, (ConnectTimeout, ReadTimeout, TotalTimeout)):
+            raise
+        elif isinstance(e, socket.timeout):
+            raise Timeout(timeout=timeout_config.total_timeout) from e
+        elif isinstance(e, ssl.SSLError):
+            raise dns.exception.DNSException(f"TLS SSL error: {str(e)}") from e
+        else:
+            raise dns.exception.DNSException(f"TLS query failed: {str(e)}") from e
+    finally:
+        if cancel_callback:
+            try:
+                cancel_callback()
+            except Exception:
+                # Ignore exceptions in cancel callback
+                pass
 
 
 def _maybe_get_resolver(
@@ -530,20 +705,24 @@ def _maybe_get_resolver(
 async def https(
     q: dns.message.Message,
     where: str,
-    timeout: float | None = None,
+    timeout: Optional[float] = None,
     port: int = 443,
-    source: str | None = None,
+    source: Optional[str] = None,
     source_port: int = 0,  # pylint: disable=W0613
     one_rr_per_rrset: bool = False,
     ignore_trailing: bool = False,
-    client: Optional["httpx.AsyncClient|dns.quic.AsyncQuicConnection"] = None,
+    client: Optional[Union["httpx.AsyncClient", "dns.quic.AsyncQuicConnection"]] = None,
     path: str = "/dns-query",
     post: bool = True,
-    verify: bool | str | ssl.SSLContext = True,
-    bootstrap_address: str | None = None,
+    verify: Union[bool, str, ssl.SSLContext] = True,
+    bootstrap_address: Optional[str] = None,
     resolver: Optional["dns.asyncresolver.Resolver"] = None,  # pyright: ignore
     family: int = socket.AF_UNSPEC,
     http_version: HTTPVersion = HTTPVersion.DEFAULT,
+    connect_timeout: Optional[float] = None,
+    read_timeout: Optional[float] = None,
+    total_timeout: Optional[float] = None,
+    cancel_callback: Optional[callable] = None,
 ) -> dns.message.Message:
     """Return the response obtained after sending a query via DNS-over-HTTPS.
 
@@ -552,6 +731,20 @@ async def https(
 
     Unlike the other dnspython async functions, a backend cannot be provided
     in this function because httpx always auto-detects the async backend.
+
+    *connect_timeout* is the timeout in seconds for establishing a connection
+    to the server. If None, the value from TimeoutConfig is used, default 5.0s.
+
+    *read_timeout* is the timeout in seconds for receiving the first response
+    data from the server after connection is established. If None, the value
+    from TimeoutConfig is used, default 10.0s.
+
+    *total_timeout* is the total timeout in seconds for the entire query
+    operation, including lookup, connection, and response. If None, the
+    value from TimeoutConfig is used, default 30.0s.
+
+    *cancel_callback* is an optional callable that will be executed when the
+    query is cancelled or times out, allowing for resource cleanup.
 
     See :py:func:`dns.query.https()` for the documentation of the other
     parameters, exceptions, and return type of this method.
@@ -609,6 +802,10 @@ async def https(
             verify=verify,
             post=post,
             connection=client,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            total_timeout=total_timeout,
+            cancel_callback=cancel_callback,
         )
 
     if not have_doh:
@@ -618,89 +815,129 @@ async def https(
         raise ValueError("client parameter must be an httpx.AsyncClient")
     # pylint: enable=possibly-used-before-assignment
 
-    wire = q.to_wire()
-    headers = {"accept": "application/dns-message"}
+    # Create timeout configuration
+    timeout_config = TimeoutConfig(connect_timeout, read_timeout, total_timeout)
+    use_total_timeout = total_timeout if total_timeout is not None else timeout
+    (begin_time, total_expiration) = _compute_times(use_total_timeout or timeout_config.total_timeout)
 
-    h1 = http_version in (HTTPVersion.H1, HTTPVersion.DEFAULT)
-    h2 = http_version in (HTTPVersion.H2, HTTPVersion.DEFAULT)
+    try:
+        wire = q.to_wire()
+        headers = {"accept": "application/dns-message"}
 
-    backend = dns.asyncbackend.get_default_backend()
+        h1 = http_version in (HTTPVersion.H1, HTTPVersion.DEFAULT)
+        h2 = http_version in (HTTPVersion.H2, HTTPVersion.DEFAULT)
 
-    if source is None:
-        local_address = None
-        local_port = 0
-    else:
-        local_address = source
-        local_port = source_port
+        backend = dns.asyncbackend.get_default_backend()
 
-    if client:
-        cm: contextlib.AbstractAsyncContextManager = NullContext(client)
-    else:
-        transport = backend.get_transport_class()(
-            local_address=local_address,
-            http1=h1,
-            http2=h2,
-            verify=verify,
-            local_port=local_port,
-            bootstrap_address=bootstrap_address,
-            resolver=resolver,
-            family=family,
-        )
-
-        cm = httpx.AsyncClient(  # pyright: ignore
-            http1=h1, http2=h2, verify=verify, transport=transport  # type: ignore
-        )
-
-    async with cm as the_client:
-        # see https://tools.ietf.org/html/rfc8484#section-4.1.1 for DoH
-        # GET and POST examples
-        if post:
-            headers.update(
-                {
-                    "content-type": "application/dns-message",
-                    "content-length": str(len(wire)),
-                }
-            )
-            response = await backend.wait_for(
-                the_client.post(  # pyright: ignore
-                    url,
-                    headers=headers,
-                    content=wire,
-                    extensions=extensions,
-                ),
-                timeout,
-            )
+        if source is None:
+            local_address = None
+            local_port = 0
         else:
-            wire = base64.urlsafe_b64encode(wire).rstrip(b"=")
-            twire = wire.decode()  # httpx does a repr() if we give it bytes
-            response = await backend.wait_for(
-                the_client.get(  # pyright: ignore
-                    url,
-                    headers=headers,
-                    params={"dns": twire},
-                    extensions=extensions,
-                ),
-                timeout,
+            local_address = source
+            local_port = source_port
+
+        # Configure httpx timeouts
+        httpx_timeout = httpx.Timeout(
+            connect=timeout_config.connect_timeout,
+            read=timeout_config.read_timeout,
+            write=timeout_config.read_timeout,
+            pool=timeout_config.connect_timeout,
+        )
+
+        if client:
+            cm: contextlib.AbstractAsyncContextManager = NullContext(client)
+        else:
+            transport = backend.get_transport_class()(
+                local_address=local_address,
+                http1=h1,
+                http2=h2,
+                verify=verify,
+                local_port=local_port,
+                bootstrap_address=bootstrap_address,
+                resolver=resolver,
+                family=family,
             )
 
-    # see https://tools.ietf.org/html/rfc8484#section-4.2.1 for info about DoH
-    # status codes
-    if response.status_code < 200 or response.status_code > 299:
-        raise ValueError(
-            f"{where} responded with status code {response.status_code}"
-            f"\nResponse body: {response.content!r}"
+            cm = httpx.AsyncClient(  # pyright: ignore
+                http1=h1, http2=h2, verify=verify, transport=transport, timeout=httpx_timeout  # type: ignore
+            )
+
+        async with cm as the_client:
+            # Override client timeout if we created it
+            if not client:
+                the_client.timeout = httpx_timeout
+            
+            # see https://tools.ietf.org/html/rfc8484#section-4.1.1 for DoH
+            # GET and POST examples
+            if post:
+                headers.update(
+                    {
+                        "content-type": "application/dns-message",
+                        "content-length": str(len(wire)),
+                    }
+                )
+                response = await backend.wait_for(
+                    the_client.post(  # pyright: ignore
+                        url,
+                        headers=headers,
+                        content=wire,
+                        extensions=extensions,
+                    ),
+                    _timeout(total_expiration, time.time(), "total", f"{where}:{port}", "https"),
+                )
+            else:
+                wire = base64.urlsafe_b64encode(wire).rstrip(b"=")
+                twire = wire.decode()  # httpx does a repr() if we give it bytes
+                response = await backend.wait_for(
+                    the_client.get(  # pyright: ignore
+                        url,
+                        headers=headers,
+                        params={"dns": twire},
+                        extensions=extensions,
+                    ),
+                    _timeout(total_expiration, time.time(), "total", f"{where}:{port}", "https"),
+                )
+
+        # see https://tools.ietf.org/html/rfc8484#section-4.2.1 for info about DoH
+        # status codes
+        if response.status_code < 200 or response.status_code > 299:
+            raise ValueError(
+                f"{where} responded with status code {response.status_code}"
+                f"\nResponse body: {response.content!r}"
+            )
+        r = dns.message.from_wire(
+            response.content,
+            keyring=q.keyring,
+            request_mac=q.request_mac,
+            one_rr_per_rrset=one_rr_per_rrset,
+            ignore_trailing=ignore_trailing,
         )
-    r = dns.message.from_wire(
-        response.content,
-        keyring=q.keyring,
-        request_mac=q.request_mac,
-        one_rr_per_rrset=one_rr_per_rrset,
-        ignore_trailing=ignore_trailing,
-    )
-    r.time = response.elapsed.total_seconds()
-    if not q.is_response(r):
-        raise BadResponse
-    return r
+        r.time = response.elapsed.total_seconds()
+        if not q.is_response(r):
+            raise BadResponse
+        return r
+    except (Timeout, httpx.TimeoutException, ConnectionError, ssl.SSLError) as e:
+        # Convert to appropriate dnspython exception
+        if isinstance(e, (ConnectTimeout, ReadTimeout, TotalTimeout)):
+            raise
+        elif isinstance(e, httpx.TimeoutException):
+            if "connect" in str(e).lower():
+                raise ConnectTimeout(timeout=timeout_config.connect_timeout, destination=f"{where}:{port}", protocol="https") from e
+            elif "read" in str(e).lower():
+                raise ReadTimeout(timeout=timeout_config.read_timeout, destination=f"{where}:{port}", protocol="https") from e
+            else:
+                raise TotalTimeout(timeout=timeout_config.total_timeout, destination=f"{where}:{port}", protocol="https") from e
+        elif isinstance(e, ssl.SSLError):
+            raise dns.exception.DNSException(f"HTTPS SSL error: {str(e)}") from e
+        else:
+            raise dns.exception.DNSException(f"HTTPS query failed: {str(e)}") from e
+    finally:
+        if cancel_callback:
+            try:
+                cancel_callback()
+            except Exception:
+                # Ignore exceptions in cancel callback
+                pass
 
 
 async def _http3(
@@ -717,6 +954,10 @@ async def _http3(
     backend: dns.asyncbackend.Backend | None = None,
     post: bool = True,
     connection: dns.quic.AsyncQuicConnection | None = None,
+    connect_timeout: float | None = None,
+    read_timeout: float | None = None,
+    total_timeout: float | None = None,
+    cancel_callback: callable | None = None,
 ) -> dns.message.Message:
     if not dns.quic.have_quic:
         raise NoDOH("DNS-over-HTTP3 is not available.")  # pragma: no cover
@@ -727,66 +968,109 @@ async def _http3(
     if url_parts.port is not None:
         port = url_parts.port
 
-    q.id = 0
-    wire = q.to_wire()
-    the_connection: dns.quic.AsyncQuicConnection
-    if connection:
-        cfactory = dns.quic.null_factory
-        mfactory = dns.quic.null_factory
-    else:
-        (cfactory, mfactory) = dns.quic.factories_for_backend(backend)
+    # Create timeout configuration
+    timeout_config = TimeoutConfig(connect_timeout, read_timeout, total_timeout)
+    use_total_timeout = total_timeout if total_timeout is not None else timeout
+    (start, total_expiration) = _compute_times(use_total_timeout or timeout_config.total_timeout)
 
-    async with cfactory() as context:
-        async with mfactory(
-            context, verify_mode=verify, server_name=hostname, h3=True
-        ) as the_manager:
-            if connection:
-                the_connection = connection
-            else:
-                the_connection = the_manager.connect(  # pyright: ignore
-                    where, port, source, source_port
-                )
-            (start, expiration) = _compute_times(timeout)
-            stream = await the_connection.make_stream(timeout)  # pyright: ignore
-            async with stream:
-                # note that send_h3() does not need await
-                stream.send_h3(url, wire, post)
-                wire = await stream.receive(_remaining(expiration))
-                _check_status(stream.headers(), where, wire)
-            finish = time.time()
-        r = dns.message.from_wire(
-            wire,
-            keyring=q.keyring,
-            request_mac=q.request_mac,
-            one_rr_per_rrset=one_rr_per_rrset,
-            ignore_trailing=ignore_trailing,
-        )
-    r.time = max(finish - start, 0.0)
-    if not q.is_response(r):
-        raise BadResponse
-    return r
+    try:
+        q.id = 0
+        wire = q.to_wire()
+        the_connection: dns.quic.AsyncQuicConnection
+        if connection:
+            cfactory = dns.quic.null_factory
+            mfactory = dns.quic.null_factory
+        else:
+            (cfactory, mfactory) = dns.quic.factories_for_backend(backend)
+
+        async with cfactory() as context:
+            async with mfactory(
+                context, verify_mode=verify, server_name=hostname, h3=True
+            ) as the_manager:
+                if connection:
+                    the_connection = connection
+                else:
+                    # Use connect timeout for QUIC connection establishment
+                    connect_expiration = start + timeout_config.connect_timeout
+                    the_connection = the_manager.connect(  # pyright: ignore
+                        where, port, source, source_port
+                    )
+                # Use read timeout for stream creation and data transfer
+                stream = await the_connection.make_stream(_timeout(start + timeout_config.read_timeout, time.time(), "read", f"{where}:{port}", "http3"))  # pyright: ignore
+                async with stream:
+                    # note that send_h3() does not need await
+                    stream.send_h3(url, wire, post)
+                    wire = await stream.receive(_timeout(total_expiration, time.time(), "total", f"{where}:{port}", "http3"))
+                    _check_status(stream.headers(), where, wire)
+                finish = time.time()
+            r = dns.message.from_wire(
+                wire,
+                keyring=q.keyring,
+                request_mac=q.request_mac,
+                one_rr_per_rrset=one_rr_per_rrset,
+                ignore_trailing=ignore_trailing,
+            )
+        r.time = max(finish - start, 0.0)
+        if not q.is_response(r):
+            raise BadResponse
+        return r
+    except (Timeout, ConnectionError, ssl.SSLError) as e:
+        # Convert to appropriate dnspython exception
+        if isinstance(e, (ConnectTimeout, ReadTimeout, TotalTimeout)):
+            raise
+        elif isinstance(e, socket.timeout):
+            raise Timeout(timeout=timeout_config.total_timeout) from e
+        elif isinstance(e, ssl.SSLError):
+            raise dns.exception.DNSException(f"HTTP3 SSL error: {str(e)}") from e
+        else:
+            raise dns.exception.DNSException(f"HTTP3 query failed: {str(e)}") from e
+    finally:
+        if cancel_callback:
+            try:
+                cancel_callback()
+            except Exception:
+                # Ignore exceptions in cancel callback
+                pass
 
 
 async def quic(
     q: dns.message.Message,
     where: str,
-    timeout: float | None = None,
+    timeout: Optional[float] = None,
     port: int = 853,
-    source: str | None = None,
+    source: Optional[str] = None,
     source_port: int = 0,
     one_rr_per_rrset: bool = False,
     ignore_trailing: bool = False,
-    connection: dns.quic.AsyncQuicConnection | None = None,
-    verify: bool | str = True,
-    backend: dns.asyncbackend.Backend | None = None,
-    hostname: str | None = None,
-    server_hostname: str | None = None,
+    connection: Optional[dns.quic.AsyncQuicConnection] = None,
+    verify: Union[bool, str] = True,
+    backend: Optional[dns.asyncbackend.Backend] = None,
+    hostname: Optional[str] = None,
+    server_hostname: Optional[str] = None,
+    connect_timeout: Optional[float] = None,
+    read_timeout: float | None = None,
+    total_timeout: float | None = None,
+    cancel_callback: callable | None = None,
 ) -> dns.message.Message:
     """Return the response obtained after sending an asynchronous query via
     DNS-over-QUIC.
 
     *backend*, a ``dns.asyncbackend.Backend``, or ``None``.  If ``None``,
     the default, then dnspython will use the default backend.
+
+    *connect_timeout* is the timeout in seconds for establishing a connection
+    to the server. If None, the value from TimeoutConfig is used, default 5.0s.
+
+    *read_timeout* is the timeout in seconds for receiving the first response
+    data from the server after connection is established. If None, the value
+    from TimeoutConfig is used, default 10.0s.
+
+    *total_timeout* is the total timeout in seconds for the entire query
+    operation, including lookup, connection, and response. If None, the
+    value from TimeoutConfig is used, default 30.0s.
+
+    *cancel_callback* is an optional callable that will be executed when the
+    query is cancelled or times out, allowing for resource cleanup.
 
     See :py:func:`dns.query.quic()` for the documentation of the other
     parameters, exceptions, and return type of this method.
@@ -798,43 +1082,68 @@ async def quic(
     if server_hostname is not None and hostname is None:
         hostname = server_hostname
 
-    q.id = 0
-    wire = q.to_wire()
-    the_connection: dns.quic.AsyncQuicConnection
-    if connection:
-        cfactory = dns.quic.null_factory
-        mfactory = dns.quic.null_factory
-        the_connection = connection
-    else:
-        (cfactory, mfactory) = dns.quic.factories_for_backend(backend)
+    # Create timeout configuration
+    timeout_config = TimeoutConfig(connect_timeout, read_timeout, total_timeout)
+    use_total_timeout = total_timeout if total_timeout is not None else timeout
+    (start, total_expiration) = _compute_times(use_total_timeout or timeout_config.total_timeout)
 
-    async with cfactory() as context:
-        async with mfactory(
-            context,
-            verify_mode=verify,
-            server_name=server_hostname,
-        ) as the_manager:
-            if not connection:
-                the_connection = the_manager.connect(  # pyright: ignore
-                    where, port, source, source_port
-                )
-            (start, expiration) = _compute_times(timeout)
-            stream = await the_connection.make_stream(timeout)  # pyright: ignore
-            async with stream:
-                await stream.send(wire, True)
-                wire = await stream.receive(_remaining(expiration))
-            finish = time.time()
-        r = dns.message.from_wire(
-            wire,
-            keyring=q.keyring,
-            request_mac=q.request_mac,
-            one_rr_per_rrset=one_rr_per_rrset,
-            ignore_trailing=ignore_trailing,
-        )
-    r.time = max(finish - start, 0.0)
-    if not q.is_response(r):
-        raise BadResponse
-    return r
+    try:
+        q.id = 0
+        wire = q.to_wire()
+        the_connection: dns.quic.AsyncQuicConnection
+        if connection:
+            cfactory = dns.quic.null_factory
+            mfactory = dns.quic.null_factory
+            the_connection = connection
+        else:
+            (cfactory, mfactory) = dns.quic.factories_for_backend(backend)
+
+        async with cfactory() as context:
+            async with mfactory(
+                context,
+                verify_mode=verify,
+                server_name=server_hostname,
+            ) as the_manager:
+                if not connection:
+                    # Use connect timeout for QUIC connection establishment
+                    connect_expiration = start + timeout_config.connect_timeout
+                    the_connection = the_manager.connect(  # pyright: ignore
+                        where, port, source, source_port
+                    )
+                # Use read timeout for stream creation and data transfer
+                stream = await the_connection.make_stream(_timeout(start + timeout_config.read_timeout, time.time(), "read", f"{where}:{port}", "quic"))  # pyright: ignore
+                async with stream:
+                    await stream.send(wire, True)
+                    wire = await stream.receive(_timeout(total_expiration, time.time(), "total", f"{where}:{port}", "quic"))
+                finish = time.time()
+            r = dns.message.from_wire(
+                wire,
+                keyring=q.keyring,
+                request_mac=q.request_mac,
+                one_rr_per_rrset=one_rr_per_rrset,
+                ignore_trailing=ignore_trailing,
+            )
+        r.time = max(finish - start, 0.0)
+        if not q.is_response(r):
+            raise BadResponse
+        return r
+    except (Timeout, ConnectionError, ssl.SSLError) as e:
+        # Convert to appropriate dnspython exception
+        if isinstance(e, (ConnectTimeout, ReadTimeout, TotalTimeout)):
+            raise
+        elif isinstance(e, socket.timeout):
+            raise Timeout(timeout=timeout_config.total_timeout) from e
+        elif isinstance(e, ssl.SSLError):
+            raise dns.exception.DNSException(f"QUIC SSL error: {str(e)}") from e
+        else:
+            raise dns.exception.DNSException(f"QUIC query failed: {str(e)}") from e
+    finally:
+        if cancel_callback:
+            try:
+                cancel_callback()
+            except Exception:
+                # Ignore exceptions in cancel callback
+                pass
 
 
 async def _inbound_xfr(
